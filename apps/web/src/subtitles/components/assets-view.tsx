@@ -26,6 +26,9 @@ import { parseSubtitleFile } from "@/subtitles/parse";
 import { detectSilences, DEFAULT_SILENCE_THRESHOLD_SECONDS } from "@/silence/detect";
 import { RemoveSilencesCommand } from "@/silence/remove";
 import type { ProposedCut } from "@/silence/types";
+import { detectFillerWords } from "@/filler/detect";
+import { DEFAULT_FILLER_WORDS } from "@/filler/defaults";
+import type { FillerWord } from "@/filler/types";
 import { Spinner } from "@/components/ui/spinner";
 import {
 	Section,
@@ -106,6 +109,9 @@ export function Captions() {
 		DEFAULT_SILENCE_THRESHOLD_SECONDS,
 	);
 	const [proposedCuts, setProposedCuts] = useState<ProposedCut[] | null>(null);
+
+	const [fillerWords, setFillerWords] =
+		useState<FillerWord[]>(DEFAULT_FILLER_WORDS);
 
 	const activeDiagnostics = useEditor((e) =>
 		e.diagnostics.getActive({ scope: TRANSCRIPTION_DIAGNOSTICS_SCOPE }),
@@ -189,6 +195,56 @@ export function Captions() {
 		});
 		setProposedCuts(null);
 	}, [editor, proposedCuts]);
+
+	const handleDetectFillers = useCallback(async () => {
+		dispatch({ type: "start", step: "Extracting audio..." });
+		try {
+			const audioBlob = await extractTimelineAudio({
+				tracks: editor.scenes.getActiveScene().tracks,
+				mediaAssets: editor.media.getAssets(),
+				totalDuration: editor.timeline.getTotalDuration(),
+			});
+			dispatch({ type: "update_step", step: "Preparing audio..." });
+			const { samples } = await decodeAudioToFloat32({
+				audioBlob,
+				sampleRate: DEFAULT_TRANSCRIPTION_SAMPLE_RATE,
+			});
+			const result = await transcriptionService.transcribe({
+				audioData: samples,
+				language:
+					selectedLanguage === "auto" ? undefined : selectedLanguage,
+				onProgress: handleProgress,
+			});
+			const cuts = detectFillerWords({
+				segments: result.segments,
+				fillerWords,
+			});
+			dispatch({ type: "succeed", warnings: [] });
+			if (cuts.length === 0) {
+				dispatch({
+					type: "fail",
+					error:
+						"No filler words found. Try a larger model — Whisper often drops fillers with tiny/small.",
+				});
+				return;
+			}
+			setProposedCuts(cuts);
+		} catch (error) {
+			dispatch({
+				type: "fail",
+				error:
+					error instanceof Error
+						? error.message
+						: "An unexpected error occurred",
+			});
+		}
+	}, [editor, selectedLanguage, fillerWords, handleProgress]);
+
+	const handleToggleFillerWord = useCallback((word: string) => {
+		setFillerWords((prev) =>
+			prev.map((f) => (f.word === word ? { ...f, enabled: !f.enabled } : f)),
+		);
+	}, []);
 
 	const handleGenerateTranscript = async () => {
 		dispatch({ type: "start", step: "Extracting audio..." });
@@ -486,6 +542,46 @@ export function Captions() {
 					)}
 				</SectionContent>
 			</Section>
+
+		<Section showTopBorder={true} showBottomBorder={false}>
+			<SectionContent className="flex flex-col gap-3 pt-1">
+				<div className="flex flex-wrap gap-x-3 gap-y-1.5">
+					{fillerWords.map((f) => (
+						<label
+							key={f.word}
+							className="flex cursor-pointer items-center gap-1.5"
+						>
+							<input
+								type="checkbox"
+								checked={f.enabled}
+								onChange={() => handleToggleFillerWord(f.word)}
+								disabled={isProcessing}
+								className="h-3.5 w-3.5 accent-primary"
+							/>
+							<span className="text-sm">"{f.word}"</span>
+						</label>
+					))}
+				</div>
+				<p className="text-muted-foreground text-xs">
+					Whisper may miss fillers on tiny/small models. Use medium or
+					large-v3-turbo for better results.
+				</p>
+				<Button
+					type="button"
+					variant="outline"
+					className="w-full"
+					onClick={() => void handleDetectFillers()}
+					disabled={
+						isProcessing ||
+						activeDiagnostics.length > 0 ||
+						fillerWords.every((f) => !f.enabled)
+					}
+				>
+					{isProcessing && <Spinner className="mr-1" />}
+					{isProcessing ? processing.step : "Remove Fillers"}
+				</Button>
+			</SectionContent>
+		</Section>
 		</PanelView>
 	);
 }
