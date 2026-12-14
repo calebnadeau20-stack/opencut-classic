@@ -8,6 +8,7 @@ import {
 	Happy01Icon,
 	HeadphonesIcon,
 	MagicWand05Icon,
+	ScissorIcon,
 	TextIcon,
 	Settings01Icon,
 	SlidersHorizontalIcon,
@@ -23,6 +24,7 @@ export const TAB_KEYS = [
 	"effects",
 	"transitions",
 	"captions",
+	"clean-audio",
 	"adjustment",
 	"settings",
 ] as const;
@@ -63,6 +65,10 @@ export const tabs = {
 	captions: {
 		icon: createHugeiconsIcon({ icon: ClosedCaptionIcon }),
 		label: "Captions",
+	},
+	"clean-audio": {
+		icon: createHugeiconsIcon({ icon: ScissorIcon }),
+		label: "Clean Audio",
 	},
 	adjustment: {
 		icon: createHugeiconsIcon({ icon: SlidersHorizontalIcon }),

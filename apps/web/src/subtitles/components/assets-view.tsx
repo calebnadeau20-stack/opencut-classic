@@ -7,7 +7,7 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "@/components/ui/select";
-import { useReducer, useRef, useState, useCallback } from "react";
+import { useReducer, useRef, useState } from "react";
 import { extractTimelineAudio } from "@/media/mediabunny";
 import { useEditor } from "@/editor/use-editor";
 import { TRANSCRIPTION_DIAGNOSTICS_SCOPE } from "@/transcription/diagnostics";
@@ -23,12 +23,6 @@ import { decodeAudioToFloat32 } from "@/media/audio";
 import { buildCaptionChunks } from "@/transcription/caption";
 import { insertCaptionChunksAsTextTrack } from "@/subtitles/insert";
 import { parseSubtitleFile } from "@/subtitles/parse";
-import { detectSilences, DEFAULT_SILENCE_THRESHOLD_SECONDS } from "@/silence/detect";
-import { RemoveSilencesCommand } from "@/silence/remove";
-import type { ProposedCut } from "@/silence/types";
-import { detectFillerWords } from "@/filler/detect";
-import { DEFAULT_FILLER_WORDS } from "@/filler/defaults";
-import type { FillerWord } from "@/filler/types";
 import { Spinner } from "@/components/ui/spinner";
 import {
 	Section,
@@ -89,12 +83,6 @@ function processingReducer(
 }
 /* eslint-enable opencut/prefer-object-params */
 
-function formatSeconds(seconds: number): string {
-	const m = Math.floor(seconds / 60);
-	const s = (seconds % 60).toFixed(1).padStart(4, "0");
-	return `${m}:${s}`;
-}
-
 export function Captions() {
 	const [selectedLanguage, setSelectedLanguage] =
 		useState<TranscriptionLanguage>("auto");
@@ -104,14 +92,6 @@ export function Captions() {
 	const editor = useEditor();
 
 	const isProcessing = processing.status === "processing";
-
-	const [silenceThreshold, setSilenceThreshold] = useState(
-		DEFAULT_SILENCE_THRESHOLD_SECONDS,
-	);
-	const [proposedCuts, setProposedCuts] = useState<ProposedCut[] | null>(null);
-
-	const [fillerWords, setFillerWords] =
-		useState<FillerWord[]>(DEFAULT_FILLER_WORDS);
 
 	const activeDiagnostics = useEditor((e) =>
 		e.diagnostics.getActive({ scope: TRANSCRIPTION_DIAGNOSTICS_SCOPE }),
@@ -136,115 +116,6 @@ export function Captions() {
 		const trackId = insertCaptionChunksAsTextTrack({ editor, captions });
 		return trackId !== null;
 	};
-
-	const handleDetectSilences = useCallback(async () => {
-		dispatch({ type: "start", step: "Extracting audio..." });
-		try {
-			const audioBlob = await extractTimelineAudio({
-				tracks: editor.scenes.getActiveScene().tracks,
-				mediaAssets: editor.media.getAssets(),
-				totalDuration: editor.timeline.getTotalDuration(),
-			});
-			dispatch({ type: "update_step", step: "Preparing audio..." });
-			const { samples } = await decodeAudioToFloat32({
-				audioBlob,
-				sampleRate: DEFAULT_TRANSCRIPTION_SAMPLE_RATE,
-			});
-			const result = await transcriptionService.transcribe({
-				audioData: samples,
-				language:
-					selectedLanguage === "auto" ? undefined : selectedLanguage,
-				onProgress: handleProgress,
-			});
-			const cuts = detectSilences({
-				segments: result.segments,
-				thresholdSeconds: silenceThreshold,
-			});
-			dispatch({ type: "succeed", warnings: [] });
-			if (cuts.length === 0) {
-				dispatch({
-					type: "fail",
-					error: `No silences longer than ${silenceThreshold}s found.`,
-				});
-				return;
-			}
-			setProposedCuts(cuts);
-		} catch (error) {
-			dispatch({
-				type: "fail",
-				error:
-					error instanceof Error
-						? error.message
-						: "An unexpected error occurred",
-			});
-		}
-	}, [editor, selectedLanguage, silenceThreshold, handleProgress]);
-
-	const handleToggleCut = useCallback((id: string) => {
-		setProposedCuts((prev) =>
-			prev
-				? prev.map((c) => (c.id === id ? { ...c, enabled: !c.enabled } : c))
-				: prev,
-		);
-	}, []);
-
-	const handleApplyCuts = useCallback(() => {
-		if (!proposedCuts) return;
-		editor.command.execute({
-			command: new RemoveSilencesCommand(proposedCuts),
-		});
-		setProposedCuts(null);
-	}, [editor, proposedCuts]);
-
-	const handleDetectFillers = useCallback(async () => {
-		dispatch({ type: "start", step: "Extracting audio..." });
-		try {
-			const audioBlob = await extractTimelineAudio({
-				tracks: editor.scenes.getActiveScene().tracks,
-				mediaAssets: editor.media.getAssets(),
-				totalDuration: editor.timeline.getTotalDuration(),
-			});
-			dispatch({ type: "update_step", step: "Preparing audio..." });
-			const { samples } = await decodeAudioToFloat32({
-				audioBlob,
-				sampleRate: DEFAULT_TRANSCRIPTION_SAMPLE_RATE,
-			});
-			const result = await transcriptionService.transcribe({
-				audioData: samples,
-				language:
-					selectedLanguage === "auto" ? undefined : selectedLanguage,
-				onProgress: handleProgress,
-			});
-			const cuts = detectFillerWords({
-				segments: result.segments,
-				fillerWords,
-			});
-			dispatch({ type: "succeed", warnings: [] });
-			if (cuts.length === 0) {
-				dispatch({
-					type: "fail",
-					error:
-						"No filler words found. Try a larger model — Whisper often drops fillers with tiny/small.",
-				});
-				return;
-			}
-			setProposedCuts(cuts);
-		} catch (error) {
-			dispatch({
-				type: "fail",
-				error:
-					error instanceof Error
-						? error.message
-						: "An unexpected error occurred",
-			});
-		}
-	}, [editor, selectedLanguage, fillerWords, handleProgress]);
-
-	const handleToggleFillerWord = useCallback((word: string) => {
-		setFillerWords((prev) =>
-			prev.map((f) => (f.word === word ? { ...f, enabled: !f.enabled } : f)),
-		);
-	}, []);
 
 	const handleGenerateTranscript = async () => {
 		dispatch({ type: "start", step: "Extracting audio..." });
@@ -463,125 +334,6 @@ export function Captions() {
 					)}
 				</SectionContent>
 			</Section>
-
-			<Section showTopBorder={true} showBottomBorder={false}>
-				<SectionContent className="flex flex-col gap-3 pt-1">
-					<SectionFields>
-						<SectionField label="Min silence (s)">
-							<input
-								type="number"
-								min={0.1}
-								max={10}
-								step={0.1}
-								value={silenceThreshold}
-								onChange={(e) =>
-									setSilenceThreshold(parseFloat(e.target.value) || 0.5)
-								}
-								disabled={isProcessing}
-								className="border-input bg-background flex h-8 w-full rounded-md border px-2 text-sm"
-							/>
-						</SectionField>
-					</SectionFields>
-
-					{proposedCuts ? (
-						<>
-							<div className="flex max-h-48 flex-col gap-1 overflow-y-auto rounded-md border p-2">
-								{proposedCuts.map((cut) => (
-									<label
-										key={cut.id}
-										className="flex cursor-pointer items-center gap-2 rounded px-1 py-0.5 hover:bg-muted/50"
-									>
-										<input
-											type="checkbox"
-											checked={cut.enabled}
-											onChange={() => handleToggleCut(cut.id)}
-											className="h-3.5 w-3.5 accent-primary"
-										/>
-										<span className="flex-1 font-mono text-xs">
-											{formatSeconds(cut.startSeconds)} →{" "}
-											{formatSeconds(cut.endSeconds)}
-										</span>
-										<span className="text-muted-foreground text-xs">
-											{cut.reason}
-										</span>
-									</label>
-								))}
-							</div>
-							<div className="flex gap-2">
-								<Button
-									type="button"
-									className="flex-1"
-									onClick={handleApplyCuts}
-									disabled={proposedCuts.filter((c) => c.enabled).length === 0}
-								>
-									Apply {proposedCuts.filter((c) => c.enabled).length} cut
-									{proposedCuts.filter((c) => c.enabled).length !== 1
-										? "s"
-										: ""}
-								</Button>
-								<Button
-									type="button"
-									variant="outline"
-									onClick={() => setProposedCuts(null)}
-								>
-									Cancel
-								</Button>
-							</div>
-						</>
-					) : (
-						<Button
-							type="button"
-							variant="outline"
-							className="w-full"
-							onClick={() => void handleDetectSilences()}
-							disabled={isProcessing || activeDiagnostics.length > 0}
-						>
-							{isProcessing && <Spinner className="mr-1" />}
-							{isProcessing ? processing.step : "Remove Silences"}
-						</Button>
-					)}
-				</SectionContent>
-			</Section>
-
-		<Section showTopBorder={true} showBottomBorder={false}>
-			<SectionContent className="flex flex-col gap-3 pt-1">
-				<div className="flex flex-wrap gap-x-3 gap-y-1.5">
-					{fillerWords.map((f) => (
-						<label
-							key={f.word}
-							className="flex cursor-pointer items-center gap-1.5"
-						>
-							<input
-								type="checkbox"
-								checked={f.enabled}
-								onChange={() => handleToggleFillerWord(f.word)}
-								disabled={isProcessing}
-								className="h-3.5 w-3.5 accent-primary"
-							/>
-							<span className="text-sm">"{f.word}"</span>
-						</label>
-					))}
-				</div>
-				<p className="text-muted-foreground text-xs">
-					Whisper may miss fillers on tiny/small models. Use medium or
-					large-v3-turbo for better results.
-				</p>
-				<Button
-					type="button"
-					variant="outline"
-					className="w-full"
-					onClick={() => void handleDetectFillers()}
-					disabled={
-						isProcessing ||
-						activeDiagnostics.length > 0 ||
-						fillerWords.every((f) => !f.enabled)
-					}
-				>
-					{isProcessing && <Spinner className="mr-1" />}
-					{isProcessing ? processing.step : "Remove Fillers"}
-				</Button>
-			</SectionContent>
-		</Section>
 		</PanelView>
 	);
 }
