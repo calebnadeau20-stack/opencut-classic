@@ -30,9 +30,7 @@ import type {
 	TranscriptionSegment,
 } from "@/transcription/types";
 import { transcriptionService } from "@/services/transcription/service";
-import { decodeAudioToFloat32 } from "@/media/audio";
-import { extractTimelineAudio } from "@/media/mediabunny";
-import { timelineHasAudio } from "@/media/audio";
+import { timelineHasAudio, extractAudioForTranscription } from "@/media/audio";
 import { detectSilences, DEFAULT_SILENCE_THRESHOLD_SECONDS } from "@/silence/detect";
 import { detectFillerWords } from "@/filler/detect";
 import { RemoveSilencesCommand } from "@/silence/remove";
@@ -233,24 +231,19 @@ export function CleanAudioView() {
 		cancelledRef.current = false;
 		dispatch({ type: "start" });
 
-		// Step 1 (0–25 %): extract audio on main thread
-		// decodeAudioData is async and non-blocking — the browser handles it off-thread
+		// Step 1 (0–25 %): decode and resample to 16 kHz mono on main thread.
+		// Yields during mediabunny's for-await loop to prevent microtask starvation.
+		// OfflineAudioContext.startRendering() runs off-thread — no main-thread block.
 		dispatch({ type: "progress", step: "Extracting audio...", percent: 5 });
-		const audioBlob = await extractTimelineAudio({
+		const samples = await extractAudioForTranscription({
 			tracks,
 			mediaAssets,
-			totalDuration: editor.timeline.getTotalDuration(),
+			targetSampleRate: DEFAULT_TRANSCRIPTION_SAMPLE_RATE,
 		});
 
 		if (cancelledRef.current) throw new Error("cancelled");
 
 		dispatch({ type: "progress", step: "Preparing audio...", percent: 20 });
-		const { samples } = await decodeAudioToFloat32({
-			audioBlob,
-			sampleRate: DEFAULT_TRANSCRIPTION_SAMPLE_RATE,
-		});
-
-		if (cancelledRef.current) throw new Error("cancelled");
 
 		// Step 2 (25–100 %): transcribe via Whisper Web Worker
 		const handleTranscriptionProgress = (progress: TranscriptionProgress) => {

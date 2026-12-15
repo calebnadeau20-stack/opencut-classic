@@ -774,6 +774,163 @@ export function extractRmsBuckets({
 	return computeRmsBuckets({ buffer, buckets });
 }
 
+function yieldToMain(): Promise<void> {
+	return new Promise((r) => setTimeout(r, 0));
+}
+
+async function resolveAudioForTranscription({
+	asset,
+	audioContext,
+}: {
+	asset: MediaAsset;
+	audioContext: AudioContext;
+}): Promise<AudioBuffer | null> {
+	if (asset.type === "audio") {
+		try {
+			const arrayBuffer = await asset.file.arrayBuffer();
+			await yieldToMain();
+			return await audioContext.decodeAudioData(arrayBuffer.slice(0));
+		} catch (error) {
+			console.warn("Failed to decode audio asset:", error);
+			return null;
+		}
+	}
+
+	const input = new Input({
+		source: new BlobSource(asset.file),
+		formats: ALL_FORMATS,
+	});
+
+	try {
+		const audioTrack = await input.getPrimaryAudioTrack();
+		if (!audioTrack) return null;
+
+		const sink = new AudioBufferSink(audioTrack);
+		const chunks: AudioBuffer[] = [];
+		let totalSamples = 0;
+		let chunksSinceYield = 0;
+
+		for await (const { buffer } of sink.buffers(0)) {
+			chunks.push(buffer);
+			totalSamples += buffer.length;
+			chunksSinceYield++;
+			// Yield to the browser event loop periodically to prevent microtask starvation
+			if (chunksSinceYield >= 8) {
+				chunksSinceYield = 0;
+				await yieldToMain();
+			}
+		}
+
+		if (chunks.length === 0) return null;
+
+		const nativeSampleRate = chunks[0].sampleRate;
+		const numChannels = Math.min(MAX_AUDIO_CHANNELS, chunks[0].numberOfChannels);
+
+		const nativeBuffer = audioContext.createBuffer(
+			numChannels,
+			totalSamples,
+			nativeSampleRate,
+		);
+		let offset = 0;
+		for (const chunk of chunks) {
+			for (let ch = 0; ch < numChannels; ch++) {
+				const src = chunk.getChannelData(
+					Math.min(ch, chunk.numberOfChannels - 1),
+				);
+				nativeBuffer.getChannelData(ch).set(src, offset);
+			}
+			offset += chunk.length;
+		}
+
+		return nativeBuffer;
+	} catch (error) {
+		console.warn("Failed to decode video asset audio:", error);
+		return null;
+	} finally {
+		input.dispose();
+	}
+}
+
+/**
+ * Extracts a mono Float32Array at targetSampleRate directly from the timeline,
+ * without going through a WAV intermediate. Uses OfflineAudioContext for
+ * resampling (runs off the main thread) and yields during the mediabunny
+ * for-await loop to prevent microtask starvation on video assets.
+ */
+export async function extractAudioForTranscription({
+	tracks,
+	mediaAssets,
+	targetSampleRate = 16000,
+}: {
+	tracks: SceneTracks;
+	mediaAssets: MediaAsset[];
+	targetSampleRate?: number;
+}): Promise<Float32Array> {
+	const audioContext = createAudioContext();
+	const candidates = collectAudibleCandidates({ tracks, mediaAssets });
+	if (candidates.length === 0) return new Float32Array(0);
+
+	let totalDuration = 0;
+	const resolved: Array<{
+		buffer: AudioBuffer;
+		startTime: number;
+		trimStart: number;
+		duration: number;
+	}> = [];
+
+	for (const { element, mediaAsset } of candidates) {
+		if (isElementMuted({ element })) continue;
+
+		let buffer: AudioBuffer | null = null;
+
+		if (element.type === "audio" && element.buffer) {
+			buffer = element.buffer;
+		} else if (mediaAsset) {
+			buffer = await resolveAudioForTranscription({ asset: mediaAsset, audioContext });
+		} else if (element.type === "audio" && element.sourceType === "library") {
+			try {
+				const response = await fetch(element.sourceUrl);
+				if (response.ok) {
+					const ab = await response.arrayBuffer();
+					await yieldToMain();
+					buffer = await audioContext.decodeAudioData(ab.slice(0));
+				}
+			} catch (error) {
+				console.warn("Failed to fetch library audio:", error);
+			}
+		}
+
+		if (!buffer) continue;
+
+		const startTime = element.startTime / TICKS_PER_SECOND;
+		const duration = element.duration / TICKS_PER_SECOND;
+		const trimStart = element.trimStart / TICKS_PER_SECOND;
+
+		resolved.push({ buffer, startTime, trimStart, duration });
+		totalDuration = Math.max(totalDuration, startTime + duration);
+	}
+
+	if (resolved.length === 0) return new Float32Array(0);
+
+	const outputLength = Math.ceil(totalDuration * targetSampleRate);
+	if (outputLength <= 0) return new Float32Array(0);
+
+	// OfflineAudioContext renders at targetSampleRate, auto-resampling all
+	// source buffers regardless of their native sample rate.
+	// startRendering() runs in a background thread — does not block the main thread.
+	const offlineCtx = new OfflineAudioContext(1, outputLength, targetSampleRate);
+
+	for (const { buffer, startTime, trimStart, duration } of resolved) {
+		const source = offlineCtx.createBufferSource();
+		source.buffer = buffer;
+		source.connect(offlineCtx.destination);
+		source.start(startTime, trimStart, duration);
+	}
+
+	const rendered = await offlineCtx.startRendering();
+	return rendered.getChannelData(0).slice();
+}
+
 /**
  * Computes per-bucket waveform amplitude using the maximum RMS over a short
  * analysis window inside each bucket.
