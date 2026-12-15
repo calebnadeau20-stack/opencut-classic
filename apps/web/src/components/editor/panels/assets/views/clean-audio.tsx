@@ -2,7 +2,6 @@
 
 import { useReducer, useState, useCallback, useRef } from "react";
 import { Button } from "@/components/ui/button";
-import { Spinner } from "@/components/ui/spinner";
 import { PanelView } from "./base-panel";
 import {
 	Section,
@@ -21,6 +20,7 @@ import {
 } from "@/components/ui/select";
 import { useEditor } from "@/editor/use-editor";
 import { TRANSCRIPTION_DIAGNOSTICS_SCOPE } from "@/transcription/diagnostics";
+import { DEFAULT_TRANSCRIPTION_SAMPLE_RATE } from "@/transcription/audio";
 import { TRANSCRIPTION_LANGUAGES } from "@/transcription/supported-languages";
 import { TRANSCRIPTION_MODELS, DEFAULT_TRANSCRIPTION_MODEL } from "@/transcription/models";
 import type {
@@ -30,7 +30,8 @@ import type {
 	TranscriptionSegment,
 } from "@/transcription/types";
 import { transcriptionService } from "@/services/transcription/service";
-import { audioExtractionService } from "@/services/audio-extraction/service";
+import { decodeAudioToFloat32 } from "@/media/audio";
+import { extractTimelineAudio } from "@/media/mediabunny";
 import { timelineHasAudio } from "@/media/audio";
 import { detectSilences, DEFAULT_SILENCE_THRESHOLD_SECONDS } from "@/silence/detect";
 import { detectFillerWords } from "@/filler/detect";
@@ -143,10 +144,7 @@ function ProgressBar({
 	return (
 		<div className="flex flex-col gap-2">
 			<div className="flex items-center justify-between gap-2">
-				<div className="flex min-w-0 items-center gap-2">
-					<Spinner className="shrink-0" />
-					<span className="text-muted-foreground truncate text-xs">{step}</span>
-				</div>
+				<span className="text-muted-foreground min-w-0 truncate text-xs">{step}</span>
 				<span className="text-muted-foreground shrink-0 text-xs tabular-nums">
 					{Math.round(percent)}%
 				</span>
@@ -204,14 +202,15 @@ export function CleanAudioView() {
 	const [fillerCuts, setFillerCuts] = useState<ProposedCut[] | null>(null);
 
 	// ── shared transcription cache ────────────────────────────────────────
-	// Reuse transcription result between silence and filler detection runs
 	const transcriptionCache = useRef<TranscriptionCache | null>(null);
 
-	// ── cancel ────────────────────────────────────────────────────────────
+	// ── cancellation ──────────────────────────────────────────────────────
+	const cancelledRef = useRef(false);
+
 	const handleCancel = useCallback(() => {
-		audioExtractionService.cancel();
+		cancelledRef.current = true;
 		transcriptionService.cancel();
-		dispatch({ type: "succeed" }); // return to idle, no error
+		dispatch({ type: "succeed" });
 	}, []);
 
 	// ── shared analysis runner ────────────────────────────────────────────
@@ -220,40 +219,47 @@ export function CleanAudioView() {
 		const tracks = scene.tracks;
 		const mediaAssets = editor.media.getAssets();
 
-		// Check if there is any audible audio before doing any heavy work
+		// Fast no-audio check before any heavy work
 		if (!timelineHasAudio({ tracks, mediaAssets })) {
 			throw new Error("no-audio");
 		}
 
 		// Return cached result if model and language haven't changed
 		const cache = transcriptionCache.current;
-		if (
-			cache &&
-			cache.modelId === selectedModelId &&
-			cache.language === selectedLanguage
-		) {
+		if (cache && cache.modelId === selectedModelId && cache.language === selectedLanguage) {
 			return cache.segments;
 		}
 
+		cancelledRef.current = false;
 		dispatch({ type: "start" });
 
-		// Step 1: Extract audio off the main thread (0–40 %)
-		const samples = await audioExtractionService.extract({
+		// Step 1 (0–25 %): extract audio on main thread
+		// decodeAudioData is async and non-blocking — the browser handles it off-thread
+		dispatch({ type: "progress", step: "Extracting audio...", percent: 5 });
+		const audioBlob = await extractTimelineAudio({
 			tracks,
 			mediaAssets,
 			totalDuration: editor.timeline.getTotalDuration(),
-			onProgress: (progress, step) => {
-				dispatch({ type: "progress", step, percent: progress * 0.4 });
-			},
 		});
 
-		// Step 2: Transcribe (40–100 %)
+		if (cancelledRef.current) throw new Error("cancelled");
+
+		dispatch({ type: "progress", step: "Preparing audio...", percent: 20 });
+		const { samples } = await decodeAudioToFloat32({
+			audioBlob,
+			sampleRate: DEFAULT_TRANSCRIPTION_SAMPLE_RATE,
+		});
+
+		if (cancelledRef.current) throw new Error("cancelled");
+
+		// Step 2 (25–100 %): transcribe via Whisper Web Worker
 		const handleTranscriptionProgress = (progress: TranscriptionProgress) => {
+			if (cancelledRef.current) return;
 			if (progress.status === "loading-model") {
 				dispatch({
 					type: "progress",
 					step: `Loading model ${Math.round(progress.progress)}%`,
-					percent: 40 + progress.progress * 0.3,
+					percent: 25 + progress.progress * 0.45,
 				});
 			} else if (progress.status === "transcribing") {
 				dispatch({ type: "progress", step: "Transcribing...", percent: 75 });
@@ -267,7 +273,9 @@ export function CleanAudioView() {
 			onProgress: handleTranscriptionProgress,
 		});
 
-		// Cache the result for reuse by the other button
+		if (cancelledRef.current) throw new Error("cancelled");
+
+		// Cache for reuse by the other button without re-extracting
 		transcriptionCache.current = {
 			modelId: selectedModelId,
 			language: selectedLanguage,
@@ -360,22 +368,16 @@ export function CleanAudioView() {
 		);
 	}, []);
 
-	// Invalidate the cache whenever model or language changes
-	const handleModelChange = useCallback(
-		(v: string) => {
-			setSelectedModelId(v as TranscriptionModelId);
-			transcriptionCache.current = null;
-		},
-		[],
-	);
+	// Invalidate cache when model or language changes
+	const handleModelChange = useCallback((v: string) => {
+		setSelectedModelId(v as TranscriptionModelId);
+		transcriptionCache.current = null;
+	}, []);
 
-	const handleLanguageChange = useCallback(
-		(v: string) => {
-			setSelectedLanguage(v as TranscriptionLanguage);
-			transcriptionCache.current = null;
-		},
-		[],
-	);
+	const handleLanguageChange = useCallback((v: string) => {
+		setSelectedLanguage(v as TranscriptionLanguage);
+		transcriptionCache.current = null;
+	}, []);
 
 	return (
 		<PanelView
