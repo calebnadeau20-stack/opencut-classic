@@ -1,6 +1,6 @@
 "use client";
 
-import { useReducer, useState, useCallback } from "react";
+import { useReducer, useState, useCallback, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { PanelView } from "./base-panel";
@@ -21,13 +21,17 @@ import {
 } from "@/components/ui/select";
 import { useEditor } from "@/editor/use-editor";
 import { TRANSCRIPTION_DIAGNOSTICS_SCOPE } from "@/transcription/diagnostics";
-import { DEFAULT_TRANSCRIPTION_SAMPLE_RATE } from "@/transcription/audio";
 import { TRANSCRIPTION_LANGUAGES } from "@/transcription/supported-languages";
 import { TRANSCRIPTION_MODELS, DEFAULT_TRANSCRIPTION_MODEL } from "@/transcription/models";
-import type { TranscriptionLanguage, TranscriptionModelId, TranscriptionProgress } from "@/transcription/types";
+import type {
+	TranscriptionLanguage,
+	TranscriptionModelId,
+	TranscriptionProgress,
+	TranscriptionSegment,
+} from "@/transcription/types";
 import { transcriptionService } from "@/services/transcription/service";
-import { decodeAudioToFloat32 } from "@/media/audio";
-import { extractTimelineAudio } from "@/media/mediabunny";
+import { audioExtractionService } from "@/services/audio-extraction/service";
+import { timelineHasAudio } from "@/media/audio";
 import { detectSilences, DEFAULT_SILENCE_THRESHOLD_SECONDS } from "@/silence/detect";
 import { detectFillerWords } from "@/filler/detect";
 import { RemoveSilencesCommand } from "@/silence/remove";
@@ -35,15 +39,15 @@ import { DEFAULT_FILLER_WORDS } from "@/filler/defaults";
 import type { ProposedCut } from "@/silence/types";
 import type { FillerWord } from "@/filler/types";
 
-// ── shared state machine ────────────────────────────────────────────────────
+// ── state machine ───────────────────────────────────────────────────────────
 
 type ProcessingState =
 	| { status: "idle"; error: string | null }
-	| { status: "processing"; step: string };
+	| { status: "processing"; step: string; percent: number };
 
 type ProcessingAction =
-	| { type: "start"; step: string }
-	| { type: "update_step"; step: string }
+	| { type: "start" }
+	| { type: "progress"; step: string; percent: number }
 	| { type: "succeed" }
 	| { type: "fail"; error: string };
 
@@ -54,10 +58,10 @@ function processingReducer(
 ): ProcessingState {
 	switch (action.type) {
 		case "start":
-			return { status: "processing", step: action.step };
-		case "update_step":
+			return { status: "processing", step: "Starting...", percent: 0 };
+		case "progress":
 			return state.status === "processing"
-				? { status: "processing", step: action.step }
+				? { status: "processing", step: action.step, percent: action.percent }
 				: state;
 		case "succeed":
 			return { status: "idle", error: null };
@@ -125,7 +129,48 @@ function ProposedCutsList({
 	);
 }
 
+// ── progress bar ────────────────────────────────────────────────────────────
+
+function ProgressBar({
+	step,
+	percent,
+	onCancel,
+}: {
+	step: string;
+	percent: number;
+	onCancel: () => void;
+}) {
+	return (
+		<div className="flex flex-col gap-2">
+			<div className="flex items-center justify-between gap-2">
+				<div className="flex min-w-0 items-center gap-2">
+					<Spinner className="shrink-0" />
+					<span className="text-muted-foreground truncate text-xs">{step}</span>
+				</div>
+				<span className="text-muted-foreground shrink-0 text-xs tabular-nums">
+					{Math.round(percent)}%
+				</span>
+			</div>
+			<div className="bg-muted h-1.5 w-full overflow-hidden rounded-full">
+				<div
+					className="bg-primary h-full rounded-full transition-all duration-300"
+					style={{ width: `${percent}%` }}
+				/>
+			</div>
+			<Button type="button" variant="outline" size="sm" onClick={onCancel}>
+				Cancel
+			</Button>
+		</div>
+	);
+}
+
 // ── main component ──────────────────────────────────────────────────────────
+
+type TranscriptionCache = {
+	modelId: TranscriptionModelId;
+	language: TranscriptionLanguage;
+	segments: TranscriptionSegment[];
+};
 
 export function CleanAudioView() {
 	const editor = useEditor();
@@ -155,53 +200,88 @@ export function CleanAudioView() {
 	const [silenceCuts, setSilenceCuts] = useState<ProposedCut[] | null>(null);
 
 	// ── filler state ──────────────────────────────────────────────────────
-	const [fillerWords, setFillerWords] =
-		useState<FillerWord[]>(DEFAULT_FILLER_WORDS);
+	const [fillerWords, setFillerWords] = useState<FillerWord[]>(DEFAULT_FILLER_WORDS);
 	const [fillerCuts, setFillerCuts] = useState<ProposedCut[] | null>(null);
 
-	// ── shared transcription helper ───────────────────────────────────────
-	const handleProgress = useCallback(
-		(progress: TranscriptionProgress) => {
+	// ── shared transcription cache ────────────────────────────────────────
+	// Reuse transcription result between silence and filler detection runs
+	const transcriptionCache = useRef<TranscriptionCache | null>(null);
+
+	// ── cancel ────────────────────────────────────────────────────────────
+	const handleCancel = useCallback(() => {
+		audioExtractionService.cancel();
+		transcriptionService.cancel();
+		dispatch({ type: "succeed" }); // return to idle, no error
+	}, []);
+
+	// ── shared analysis runner ────────────────────────────────────────────
+	const runAnalysis = useCallback(async (): Promise<TranscriptionSegment[]> => {
+		const scene = editor.scenes.getActiveScene();
+		const tracks = scene.tracks;
+		const mediaAssets = editor.media.getAssets();
+
+		// Check if there is any audible audio before doing any heavy work
+		if (!timelineHasAudio({ tracks, mediaAssets })) {
+			throw new Error("no-audio");
+		}
+
+		// Return cached result if model and language haven't changed
+		const cache = transcriptionCache.current;
+		if (
+			cache &&
+			cache.modelId === selectedModelId &&
+			cache.language === selectedLanguage
+		) {
+			return cache.segments;
+		}
+
+		dispatch({ type: "start" });
+
+		// Step 1: Extract audio off the main thread (0–40 %)
+		const samples = await audioExtractionService.extract({
+			tracks,
+			mediaAssets,
+			totalDuration: editor.timeline.getTotalDuration(),
+			onProgress: (progress, step) => {
+				dispatch({ type: "progress", step, percent: progress * 0.4 });
+			},
+		});
+
+		// Step 2: Transcribe (40–100 %)
+		const handleTranscriptionProgress = (progress: TranscriptionProgress) => {
 			if (progress.status === "loading-model") {
 				dispatch({
-					type: "update_step",
+					type: "progress",
 					step: `Loading model ${Math.round(progress.progress)}%`,
+					percent: 40 + progress.progress * 0.3,
 				});
 			} else if (progress.status === "transcribing") {
-				dispatch({ type: "update_step", step: "Transcribing..." });
+				dispatch({ type: "progress", step: "Transcribing...", percent: 75 });
 			}
-		},
-		[],
-	);
+		};
 
-	const runTranscription = useCallback(async () => {
-		dispatch({ type: "start", step: "Extracting audio..." });
-		const audioBlob = await extractTimelineAudio({
-			tracks: editor.scenes.getActiveScene().tracks,
-			mediaAssets: editor.media.getAssets(),
-			totalDuration: editor.timeline.getTotalDuration(),
-		});
-		dispatch({ type: "update_step", step: "Preparing audio..." });
-		const { samples } = await decodeAudioToFloat32({
-			audioBlob,
-			sampleRate: DEFAULT_TRANSCRIPTION_SAMPLE_RATE,
-		});
-		return transcriptionService.transcribe({
+		const result = await transcriptionService.transcribe({
 			audioData: samples,
 			modelId: selectedModelId,
 			language: selectedLanguage === "auto" ? undefined : selectedLanguage,
-			onProgress: handleProgress,
+			onProgress: handleTranscriptionProgress,
 		});
-	}, [editor, selectedModelId, selectedLanguage, handleProgress]);
+
+		// Cache the result for reuse by the other button
+		transcriptionCache.current = {
+			modelId: selectedModelId,
+			language: selectedLanguage,
+			segments: result.segments,
+		};
+
+		return result.segments;
+	}, [editor, selectedModelId, selectedLanguage]);
 
 	// ── silence handlers ──────────────────────────────────────────────────
 	const handleDetectSilences = useCallback(async () => {
 		try {
-			const result = await runTranscription();
-			const cuts = detectSilences({
-				segments: result.segments,
-				thresholdSeconds: silenceThreshold,
-			});
+			const segments = await runAnalysis();
+			const cuts = detectSilences({ segments, thresholdSeconds: silenceThreshold });
 			if (cuts.length === 0) {
 				dispatch({
 					type: "fail",
@@ -212,12 +292,16 @@ export function CleanAudioView() {
 			dispatch({ type: "succeed" });
 			setSilenceCuts(cuts);
 		} catch (err) {
-			dispatch({
-				type: "fail",
-				error: err instanceof Error ? err.message : "An unexpected error occurred",
-			});
+			const message = err instanceof Error ? err.message : "An unexpected error occurred";
+			if (message === "cancelled") {
+				dispatch({ type: "succeed" });
+			} else if (message === "no-audio") {
+				dispatch({ type: "fail", error: "This clip has no audio." });
+			} else {
+				dispatch({ type: "fail", error: message });
+			}
 		}
-	}, [runTranscription, silenceThreshold]);
+	}, [runAnalysis, silenceThreshold]);
 
 	const handleToggleSilenceCut = useCallback((id: string) => {
 		setSilenceCuts((prev) =>
@@ -234,11 +318,8 @@ export function CleanAudioView() {
 	// ── filler handlers ───────────────────────────────────────────────────
 	const handleDetectFillers = useCallback(async () => {
 		try {
-			const result = await runTranscription();
-			const cuts = detectFillerWords({
-				segments: result.segments,
-				fillerWords,
-			});
+			const segments = await runAnalysis();
+			const cuts = detectFillerWords({ segments, fillerWords });
 			if (cuts.length === 0) {
 				dispatch({
 					type: "fail",
@@ -250,12 +331,16 @@ export function CleanAudioView() {
 			dispatch({ type: "succeed" });
 			setFillerCuts(cuts);
 		} catch (err) {
-			dispatch({
-				type: "fail",
-				error: err instanceof Error ? err.message : "An unexpected error occurred",
-			});
+			const message = err instanceof Error ? err.message : "An unexpected error occurred";
+			if (message === "cancelled") {
+				dispatch({ type: "succeed" });
+			} else if (message === "no-audio") {
+				dispatch({ type: "fail", error: "This clip has no audio." });
+			} else {
+				dispatch({ type: "fail", error: message });
+			}
 		}
-	}, [runTranscription, fillerWords]);
+	}, [runAnalysis, fillerWords]);
 
 	const handleToggleFillerCut = useCallback((id: string) => {
 		setFillerCuts((prev) =>
@@ -275,8 +360,28 @@ export function CleanAudioView() {
 		);
 	}, []);
 
+	// Invalidate the cache whenever model or language changes
+	const handleModelChange = useCallback(
+		(v: string) => {
+			setSelectedModelId(v as TranscriptionModelId);
+			transcriptionCache.current = null;
+		},
+		[],
+	);
+
+	const handleLanguageChange = useCallback(
+		(v: string) => {
+			setSelectedLanguage(v as TranscriptionLanguage);
+			transcriptionCache.current = null;
+		},
+		[],
+	);
+
 	return (
-		<PanelView title="Clean Audio" contentClassName="px-0 flex flex-col h-full overflow-y-auto">
+		<PanelView
+			title="Clean Audio"
+			contentClassName="px-0 flex flex-col h-full overflow-y-auto"
+		>
 			{/* ── Model & language ── */}
 			<Section showTopBorder={false} showBottomBorder={false}>
 				<SectionContent className="pt-1">
@@ -284,7 +389,7 @@ export function CleanAudioView() {
 						<SectionField label="Model">
 							<Select
 								value={selectedModelId}
-								onValueChange={(v) => setSelectedModelId(v as TranscriptionModelId)}
+								onValueChange={handleModelChange}
 								disabled={isProcessing}
 							>
 								<SelectTrigger>
@@ -305,7 +410,7 @@ export function CleanAudioView() {
 						<SectionField label="Language">
 							<Select
 								value={selectedLanguage}
-								onValueChange={(v) => setSelectedLanguage(v as TranscriptionLanguage)}
+								onValueChange={handleLanguageChange}
 								disabled={isProcessing}
 							>
 								<SelectTrigger>
@@ -324,6 +429,17 @@ export function CleanAudioView() {
 					</SectionFields>
 				</SectionContent>
 			</Section>
+
+			{/* ── Progress bar (shown while processing) ── */}
+			{isProcessing && (
+				<div className="px-3 pb-3">
+					<ProgressBar
+						step={processing.step}
+						percent={processing.percent}
+						onCancel={handleCancel}
+					/>
+				</div>
+			)}
 
 			{/* ── Remove Silences ── */}
 			<Section
@@ -369,8 +485,7 @@ export function CleanAudioView() {
 							onClick={() => void handleDetectSilences()}
 							disabled={isDisabled}
 						>
-							{isProcessing && <Spinner className="mr-1" />}
-							{isProcessing ? processing.step : "Remove Silences"}
+							Remove Silences
 						</Button>
 					)}
 				</SectionContent>
@@ -390,10 +505,7 @@ export function CleanAudioView() {
 				<SectionContent className="flex flex-col gap-3 pt-1">
 					<div className="flex flex-wrap gap-x-3 gap-y-1.5">
 						{fillerWords.map((f) => (
-							<label
-								key={f.word}
-								className="flex cursor-pointer items-center gap-1.5"
-							>
+							<label key={f.word} className="flex cursor-pointer items-center gap-1.5">
 								<input
 									type="checkbox"
 									checked={f.enabled}
@@ -406,8 +518,8 @@ export function CleanAudioView() {
 						))}
 					</div>
 					<p className="text-muted-foreground text-xs">
-						Use Medium or Large v3 Turbo for better filler detection — smaller
-						models often miss them.
+						Use Medium or Large v3 Turbo for better filler detection — smaller models
+						often miss them.
 					</p>
 
 					{fillerCuts ? (
@@ -425,8 +537,7 @@ export function CleanAudioView() {
 							onClick={() => void handleDetectFillers()}
 							disabled={isDisabled || fillerWords.every((f) => !f.enabled)}
 						>
-							{isProcessing && <Spinner className="mr-1" />}
-							{isProcessing ? processing.step : "Remove Fillers"}
+							Remove Fillers
 						</Button>
 					)}
 				</SectionContent>
