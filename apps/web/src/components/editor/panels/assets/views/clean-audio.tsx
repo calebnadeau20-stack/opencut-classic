@@ -22,14 +22,14 @@ import { useEditor } from "@/editor/use-editor";
 import { TRANSCRIPTION_DIAGNOSTICS_SCOPE } from "@/transcription/diagnostics";
 import { DEFAULT_TRANSCRIPTION_SAMPLE_RATE } from "@/transcription/audio";
 import { TRANSCRIPTION_LANGUAGES } from "@/transcription/supported-languages";
-import { TRANSCRIPTION_MODELS, DEFAULT_TRANSCRIPTION_MODEL } from "@/transcription/models";
+import { CLEAN_AUDIO_TRANSCRIPTION_MODELS, DEFAULT_CLEAN_AUDIO_MODEL } from "@/transcription/models";
 import type {
 	TranscriptionLanguage,
-	TranscriptionModelId,
+	CleanAudioModelId,
 	TranscriptionProgress,
 	TranscriptionSegment,
 } from "@/transcription/types";
-import { transcriptionService } from "@/services/transcription/service";
+import { cleanAudioTranscriptionService } from "@/services/transcription/clean-audio-service";
 import { timelineHasAudio, extractAudioForTranscription } from "@/media/audio";
 import { detectSilences, DEFAULT_SILENCE_THRESHOLD_SECONDS } from "@/silence/detect";
 import { detectFillerWords } from "@/filler/detect";
@@ -163,7 +163,7 @@ function ProgressBar({
 // ── main component ──────────────────────────────────────────────────────────
 
 type TranscriptionCache = {
-	modelId: TranscriptionModelId;
+	modelId: CleanAudioModelId;
 	language: TranscriptionLanguage;
 	segments: TranscriptionSegment[];
 };
@@ -183,8 +183,8 @@ export function CleanAudioView() {
 	const isDisabled = isProcessing || activeDiagnostics.length > 0;
 
 	// ── shared settings ───────────────────────────────────────────────────
-	const [selectedModelId, setSelectedModelId] = useState<TranscriptionModelId>(
-		DEFAULT_TRANSCRIPTION_MODEL,
+	const [selectedModelId, setSelectedModelId] = useState<CleanAudioModelId>(
+		DEFAULT_CLEAN_AUDIO_MODEL,
 	);
 	const [selectedLanguage, setSelectedLanguage] =
 		useState<TranscriptionLanguage>("auto");
@@ -207,7 +207,7 @@ export function CleanAudioView() {
 
 	const handleCancel = useCallback(() => {
 		cancelledRef.current = true;
-		transcriptionService.cancel();
+		cleanAudioTranscriptionService.cancel();
 		dispatch({ type: "succeed" });
 	}, []);
 
@@ -259,7 +259,7 @@ export function CleanAudioView() {
 			}
 		};
 
-		const result = await transcriptionService.transcribe({
+		const result = await cleanAudioTranscriptionService.transcribe({
 			audioData: samples,
 			modelId: selectedModelId,
 			language: selectedLanguage === "auto" ? undefined : selectedLanguage,
@@ -363,7 +363,7 @@ export function CleanAudioView() {
 
 	// Invalidate cache when model or language changes
 	const handleModelChange = useCallback((v: string) => {
-		setSelectedModelId(v as TranscriptionModelId);
+		setSelectedModelId(v as CleanAudioModelId);
 		transcriptionCache.current = null;
 	}, []);
 
@@ -391,7 +391,7 @@ export function CleanAudioView() {
 									<SelectValue />
 								</SelectTrigger>
 								<SelectContent>
-									{TRANSCRIPTION_MODELS.map((m) => (
+									{CLEAN_AUDIO_TRANSCRIPTION_MODELS.map((m) => (
 										<SelectItem key={m.id} value={m.id}>
 											{m.name}
 											<span className="text-muted-foreground ml-1.5 text-xs">

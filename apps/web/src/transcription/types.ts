@@ -33,6 +33,19 @@ export type TranscriptionModelId =
 	| "whisper-medium"
 	| "whisper-large-v3-turbo";
 
+export type CleanAudioModelId =
+	| "whisper-tiny-timestamped"
+	| "whisper-base-timestamped"
+	| "whisper-small-timestamped"
+	| "whisper-large-v3-turbo-timestamped";
+
+export interface CleanAudioModel {
+	id: CleanAudioModelId;
+	name: string;
+	huggingFaceId: string;
+	description: string;
+}
+
 export interface TranscriptionModel {
 	id: TranscriptionModelId;
 	name: string;
